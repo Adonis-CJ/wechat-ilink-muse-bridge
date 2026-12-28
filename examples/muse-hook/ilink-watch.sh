@@ -471,17 +471,20 @@ if [ "$vc_last" -eq 0 ] || [ $((NOW - vc_last)) -ge 3600 ]; then
 fi
 
 # 崩溃恢复：上一个 worker 超过 10 分钟没处理完，把消息退回 pending
-# 崩溃恢复：上一个 worker 超过 10 分钟没处理完，把消息退回 pending
 # 注意：必须用 -cmin（inode 变更时间）而非 -mmin（内容修改时间）：
 # worker 用 mv 认领队列时 mtime 保留为消息落盘时间，若消息在 pending 里
 # 积压超过 10 分钟，认领瞬间就会被误判过期、打回 pending 形成乒乓循环。
 # mv 会刷新 ctime，ctime 才是真正的“被认领时间”。
-# 待处理队列里还有批次时不回收：先处理排队中的（它更新），卡住的下一轮再说。
-# 否则 mv 会覆盖掉尚未处理的新批次——覆盖即永久丢失。
+# pending 非空时也必须回收（把 processing 的 msgs 合并到 pending 前面）：
+# 旧逻辑只在 pending 为空时回收，worker 卡死期间新消息落入 pending 后
+# 就永不回收，且新 worker 认领 mv pending->processing 会覆盖卡死批次，
+# 队列永久死锁（2026-12-28 实发）。合并而非 mv 覆盖，两批都不丢。
 NOW=$(date +%s)  # fix4 L-15: fresh sample — recovery math must not
 # use the start-of-round NOW after the version-check block above.
+STALE_PROC_MIN=${ILINK_STALE_PROC_MIN:-10}
+case "$STALE_PROC_MIN" in ''|*[!0-9]*) STALE_PROC_MIN=10 ;; esac
 pending_msgs=$(queue_count "$PENDING")
-if [ -f "$PROC" ] && [ "${pending_msgs:-0}" -eq 0 ] && [ -n "$(find "$PROC" -cmin +10 2>/dev/null || true)" ]; then
+if [ -f "$PROC" ] && [ -n "$(find "$PROC" -cmin +"$STALE_PROC_MIN" 2>/dev/null || true)" ]; then
   # Fix4 H-08: recycle only while holding the driver lock. If the
   # daemon holds it, it may be landing a fresh batch into pending
   # right now; recycling here could race its landing and lose the
@@ -493,11 +496,86 @@ if [ -f "$PROC" ] && [ "${pending_msgs:-0}" -eq 0 ] && [ -n "$(find "$PROC" -cmi
   # live-but-slow worker from a dead one.)
   proc_mtime=$(stat -c %Y "$PROC" 2>/dev/null || echo 0)
   if flock -n 8 && [ $((NOW - proc_mtime)) -ge 60 ]; then
-    mv "$PROC" "$PENDING"
-    log "recovered stale processing file to pending"
-    # 卡住计时：能被回收说明这一轮处理至少已卡了 10 分钟，起点回拨 600 秒
-    if [ "$(astate stuck_since)" -eq 0 ]; then
-      aset stuck_since $((NOW - 600))
+    recycled=0
+    if [ "${pending_msgs:-0}" -eq 0 ]; then
+      mv "$PROC" "$PENDING"
+      recycled=1
+    else
+      # 合并回收：processing 在前（时序）、pending 在后，按 message_id
+      # 去重（保留先出现的一份），原子写回 pending，成功才删 processing。
+      # 退出码：0 合并成功；2 processing 损坏（隔离保留现场后继续，
+      # 否则新 worker 认领时 mv 会直接覆盖掉它）；其它失败保留两文件
+      # 原样、本轮 silent，下轮重试——绝不在合并失败时 wake 认领。
+      merge_rc=0
+      python3 - "$PROC" "$PENDING" <<'PYEOF' || merge_rc=$?
+import json, os, sys
+proc_path, pend_path = sys.argv[1], sys.argv[2]
+def load(path):
+    with open(path, encoding="utf-8") as f:
+        data = json.load(f)
+    if not isinstance(data, dict):
+        raise ValueError("queue is not an object")
+    msgs = data.get("msgs") or []
+    if not isinstance(msgs, list):
+        raise ValueError("msgs is not a list")
+    return data, msgs
+try:
+    _, proc_msgs = load(proc_path)
+except Exception:
+    sys.exit(2)
+try:
+    pend, pend_msgs = load(pend_path)
+except Exception:
+    sys.exit(3)
+seen, merged = set(), []
+for msg in proc_msgs + pend_msgs:
+    mid = msg.get("message_id") if isinstance(msg, dict) else None
+    if mid is not None:
+        if mid in seen:
+            continue
+        seen.add(mid)
+    merged.append(msg)
+pend["msgs"] = merged
+tmp = "%s.merge.%d" % (pend_path, os.getpid())
+fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(pend, f, ensure_ascii=False)
+        f.flush()
+        os.fsync(f.fileno())
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, pend_path)
+except Exception:
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    sys.exit(3)
+os.unlink(proc_path)
+PYEOF
+      if [ "$merge_rc" -eq 0 ]; then
+        recycled=1
+      elif [ "$merge_rc" -eq 2 ]; then
+        iso="$PROC.corrupt-$(date +%s)-$$"
+        if mv "$PROC" "$iso" 2>/dev/null; then
+          log_line "PROCESSING_CORRUPT: $PROC unparseable, quarantined as $iso"
+          log "PROCESSING_CORRUPT: quarantined $PROC as $iso"
+          if [ "$(astate pending_corrupt_since)" -eq 0 ]; then
+            aset pending_corrupt_since "$NOW"
+          fi
+        fi
+      else
+        log_line "STALE_MERGE_FAILED: rc=$merge_rc, keeping both queue files, retry next round"
+        log "stale processing merge failed rc=$merge_rc, retry next round"
+        silent "stale processing merge failed, retry next round"
+      fi
+    fi
+    if [ "$recycled" -eq 1 ]; then
+      log "recovered stale processing file to pending"
+      # 卡住计时：能被回收说明这一轮处理至少已卡了 10 分钟，起点回拨 600 秒
+      if [ "$(astate stuck_since)" -eq 0 ]; then
+        aset stuck_since $((NOW - 600))
+      fi
     fi
   else
     silent "stale processing file not recycled (driver lock held or touched recently)"
