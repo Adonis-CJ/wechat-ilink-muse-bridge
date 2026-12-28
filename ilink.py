@@ -1052,7 +1052,7 @@ def cmd_prune_media(max_age_days=MEDIA_PRUNE_MAX_AGE_DAYS,
 # release — a forgotten bump makes every deployment report itself
 # outdated forever, since the check compares this constant with the
 # latest release tag.
-VERSION = "1.3.3"
+VERSION = "1.3.4"
 # iLink protocol channel version, following upstream
 # @tencent-weixin/openclaw-weixin 2.4.10 (2026-10-11). Upstream sends
 # its own package version here; this bridge used to hardcode "1.0.2"
